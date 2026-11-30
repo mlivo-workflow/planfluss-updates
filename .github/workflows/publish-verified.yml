@@ -1,0 +1,59 @@
+name: Publish signed verified Planfluss packages
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Accepted stable package version
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: planfluss-public-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'mlivo-workflow/planfluss-updates'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify publisher signature and assemble exact accepted installers
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          node <<'NODE'
+          const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+          const version=process.env.RELEASE_VERSION;
+          if(!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version))throw Error('Stable version required');
+          const base=path.join('packages','v'+version),out='verified-release';fs.mkdirSync(out);
+          const raw=fs.readFileSync(path.join(base,'planfluss-complete-update.json')),e=JSON.parse(raw);
+          const keys=JSON.parse(fs.readFileSync('update-public-keys.json'));
+          if(Object.keys(e).sort().join(',')!=='keyId,payload,signature'||!Object.hasOwn(keys,e.keyId)||!crypto.verify(null,Buffer.from(e.payload,'base64'),keys[e.keyId],Buffer.from(e.signature,'base64')))throw Error('Publisher signature rejected');
+          const m=JSON.parse(Buffer.from(e.payload,'base64')),index=JSON.parse(fs.readFileSync(path.join(base,'release-parts.json')));
+          if(m.version!==version||m.kind!=='complete-app'||m.channel!=='stable'||!Object.keys(m.platforms||{}).length)throw Error('Invalid release catalogue');
+          const seen=new Set();
+          for(const [platform,a]of Object.entries(m.platforms)){
+            if(!['win32-x64','win32-arm64','darwin-x64','darwin-arm64'].includes(platform))throw Error('Unknown platform');
+            const u=new URL(a.url),name=u.pathname.split('/').at(-1);
+            if(!/^Planfluss[-A-Za-z0-9.]+\.(exe|zip)$/.test(name)||u.href!=='https://github.com/mlivo-workflow/planfluss-updates/releases/download/v'+version+'/'+name||seen.has(name))throw Error('Invalid asset URL');seen.add(name);
+            if(!Number.isSafeInteger(a.size)||a.size<=0||a.size>=2*1024**3)throw Error('Invalid asset size');
+            const parts=index[name];if(!Array.isArray(parts)||!parts.length)throw Error('Missing installer parts');
+            const fd=fs.openSync(path.join(out,name),'wx');let size=0;const h256=crypto.createHash('sha256'),h512=crypto.createHash('sha512');
+            try{for(const n of parts){if(!/^asset-\d+\.part-\d+$/.test(n))throw Error('Invalid part name');const b=fs.readFileSync(path.join(base,n));size+=b.length;if(size>a.size)throw Error('Asset too large');h256.update(b);h512.update(b);fs.writeFileSync(fd,b);}}finally{fs.closeSync(fd);}
+            if(size!==a.size||h256.digest('hex')!==a.sha256||h512.digest('base64')!==a.sha512)throw Error('Installer hash mismatch');
+          }
+          if(Object.keys(index).length!==seen.size)throw Error('Unreferenced package entries');
+          fs.writeFileSync(path.join(out,'planfluss-complete-update.json'),raw,{flag:'wx'});
+          fs.writeFileSync('release-notes.txt','Planfluss. '+version+' – geprüfte Windows-Testverteilung.\n\nInstallation und automatischer vollständiger Versionswechsel wurden auf nativen GitHub-Windows-Runnern geprüft. Diese Pakete besitzen noch kein Windows-Herausgeberzertifikat; Windows kann deshalb Sicherheitswarnungen anzeigen. Keine allgemeine Verkaufsfreigabe. Quellrepository, Bürodaten und private Signierschlüssel bleiben privat.\n');
+          NODE
+      - name: Upload draft and publish only after all uploads succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: mlivo-workflow/planfluss-updates
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "v$RELEASE_VERSION" verified-release/* --draft --title "Planfluss. $RELEASE_VERSION – Windows-Testpakete" --notes-file release-notes.txt
+          gh release edit "v$RELEASE_VERSION" --draft=false --latest
